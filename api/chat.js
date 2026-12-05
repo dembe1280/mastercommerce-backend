@@ -4,15 +4,25 @@ import { limit } from "../lib/ratelimit.js";
 
 /* ---------------------------------------------------------------
    Settings (all can be changed in Vercel > Settings > Environment Variables)
-   GEMINI_MODEL           main model                  (default gemini-3.8-flash)
-   GEMINI_FALLBACK_MODEL  used if the main one is busy (default gemini-3.5-flash-lite)
+   GROQ_API_KEY           your Groq key. If it is set, Groq answers first (very fast)
+   GROQ_MODEL             Groq model                  (default openai/gpt-oss-120b)
+   GROQ_REASONING         low | medium | high         (forces one level for every question)
+   AI_PRIMARY             groq | gemini               (default: groq when GROQ_API_KEY exists)
+   GEMINI_MODEL           Gemini model                (default gemini-3.5-flash-lite)
+   GEMINI_FALLBACK_MODEL  used if the main one is busy (default gemini-3.1-flash-lite)
    GEMINI_THINKING        low | medium | minimal | high  (forces one level for every question)
    GEMINI_MAX_OUTPUT      max answer length in tokens (default 8192)
 ---------------------------------------------------------------- */
-const MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
-const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash-lite";
+const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.1-flash-lite";
 const FORCED_THINKING = (process.env.GEMINI_THINKING || "").toLowerCase();
 const MAX_OUTPUT = Math.min(Math.max(Number(process.env.GEMINI_MAX_OUTPUT) || 8192, 1024), 32768);
+
+const GROQ_KEY = process.env.GROQ_API_KEY || "";
+const GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
+const FORCED_REASONING = (process.env.GROQ_REASONING || "").toLowerCase();
+const PRIMARY = (process.env.AI_PRIMARY || (GROQ_KEY ? "groq" : "gemini")).toLowerCase();
 
 const BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
 const url = (model, stream) =>
@@ -106,6 +116,79 @@ const textOf = (j) =>
     .map((p) => p.text || "")
     .join("");
 
+/* ---------- Groq (OpenAI-style API). Text only, so questions with pictures/PDFs go to Gemini ---------- */
+async function callGroq({ stream, system, messages, effort, signal }) {
+  const level = ["low", "medium", "high"].includes(FORCED_REASONING) ? FORCED_REASONING : effort === "medium" ? "medium" : "low";
+  let withReasoning = true;
+  let last = { status: 502, text: "" };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const payload = {
+      model: GROQ_MODEL,
+      messages: [{ role: "system", content: system }, ...messages.map((m) => ({ role: m.role, content: m.content }))],
+      stream,
+      temperature: 0.2,
+      max_completion_tokens: MAX_OUTPUT,
+    };
+    if (withReasoning) payload.reasoning_effort = level;
+    const r = await fetch(GROQ_URL, {
+      method: "POST",
+      signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${GROQ_KEY}` },
+      body: JSON.stringify(payload),
+    });
+    if (r.ok) return { r };
+    last = { status: r.status, text: await r.text().catch(() => "") };
+    console.error("groq error", GROQ_MODEL, last.status, last.text.slice(0, 300));
+    if (r.status === 400 && withReasoning && /reason/i.test(last.text)) {
+      withReasoning = false;
+      continue;
+    }
+    break;
+  }
+  return { error: last };
+}
+
+/* Tries the main provider first, then the other one if it is busy, down or not set up. */
+async function callUpstream({ stream, system, messages, contents, effort, signal, hasAttachments }) {
+  const order = [];
+  const groqOk = Boolean(GROQ_KEY) && !hasAttachments;
+  const geminiOk = Boolean(process.env.GEMINI_API_KEY);
+  if (PRIMARY === "groq") {
+    if (groqOk) order.push("groq");
+    if (geminiOk) order.push("gemini");
+  } else {
+    if (geminiOk) order.push("gemini");
+    if (groqOk) order.push("groq");
+  }
+  if (!order.length) return { error: { status: 500, text: "no AI provider configured" } };
+
+  let lastError = { status: 502, text: "" };
+  for (const kind of order) {
+    try {
+      const out = kind === "groq"
+        ? await callGroq({ stream, system, messages, effort, signal })
+        : await callGemini({ stream, system, contents, effort, signal });
+      if (out.r) return { r: out.r, kind };
+      lastError = out.error;
+    } catch (e) {
+      if (e?.name === "AbortError") throw e;
+      console.error(kind, "request failed", e);
+      lastError = { status: 502, text: String(e) };
+    }
+  }
+  return { error: lastError };
+}
+
+/* One reader for both providers */
+function pick(kind, j) {
+  if (kind === "groq") {
+    const c = j.choices?.[0];
+    const fr = c?.finish_reason;
+    return { text: c?.delta?.content ?? c?.message?.content ?? "", finish: fr === "length" ? "MAX_TOKENS" : fr || "", blocked: "" };
+  }
+  return { text: textOf(j), finish: j.candidates?.[0]?.finishReason || "", blocked: j.promptFeedback?.blockReason || "" };
+}
+
 function validate(body) {
   if (!body || !Array.isArray(body.messages) || body.messages.length === 0) return { error: "messages is required." };
   const messages = body.messages.slice(-MAX_MESSAGES);
@@ -177,12 +260,14 @@ export default async function handler(req, res) {
   });
 
   try {
-    const { r, error } = await callGemini({
+    const { r, error, kind } = await callUpstream({
       stream: wantStream,
       system: v.system,
+      messages: v.messages,
       contents,
       effort: v.effort,
       signal: controller.signal,
+      hasAttachments: v.attachments.length > 0,
     });
     clearTimeout(headerTimer);
 
@@ -197,6 +282,7 @@ export default async function handler(req, res) {
       res.setHeader("Content-Type", "text/plain; charset=utf-8");
       res.setHeader("Cache-Control", "no-cache, no-transform");
       res.setHeader("X-Accel-Buffering", "no");
+      res.setHeader("X-AI-Provider", kind); // handy when testing: see which AI answered
       res.flushHeaders?.();
 
       const decoder = new TextDecoder();
@@ -212,14 +298,13 @@ export default async function handler(req, res) {
         if (!payload || payload === "[DONE]") return;
         try {
           const j = JSON.parse(payload);
-          const text = textOf(j);
-          if (text) {
-            res.write(text);
+          const got = pick(kind, j);
+          if (got.text) {
+            res.write(got.text);
             sent = true;
           }
-          const fr = j.candidates?.[0]?.finishReason;
-          if (fr) finish = fr;
-          if (j.promptFeedback?.blockReason) blocked = j.promptFeedback.blockReason;
+          if (got.finish) finish = got.finish;
+          if (got.blocked) blocked = got.blocked;
         } catch {
           /* ignore a half-received line */
         }
@@ -251,9 +336,10 @@ export default async function handler(req, res) {
 
     /* ---------- one-piece answer (kept for older pages) ---------- */
     const data = await r.json();
-    const reply = textOf(data).trim();
+    const got = pick(kind, data);
+    const reply = got.text.trim();
     if (!reply) return bad(res, 502, "No answer was returned. Try rephrasing.");
-    return res.status(200).json({ reply, truncated: data.candidates?.[0]?.finishReason === "MAX_TOKENS" });
+    return res.status(200).json({ reply, truncated: got.finish === "MAX_TOKENS" });
   } catch (e) {
     const timedOut = e?.name === "AbortError";
     console.error("chat error", e);
