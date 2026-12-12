@@ -22,13 +22,12 @@ export default async function handler(req, res) {
     const payload = { email: auth.user.email, amount: amount, currency: "ZAR", reference,
       callback_url: `${(process.env.PAYSTACK_CALLBACK_URL || "https://mastercommerce.site").replace(/\/+$/, "")}/?premium=verify&reference=${encodeURIComponent(reference)}`,
       metadata: { user_id: user.id, plan, custom_fields: [{ display_name: "Mastercommerce plan", variable_name: "plan", value: plan }] } };
-    const planCode = plan === "annual" ? process.env.PAYSTACK_ANNUAL_PLAN_CODE : process.env.PAYSTACK_MONTHLY_PLAN_CODE;
-    if (planCode) payload.plan = planCode;
+    // One-time, manually renewed payment: no Paystack plan code is ever attached, so nothing recurs.
     const { error: insertError } = await db.from("mc_payment_transactions").insert({ user_id: user.id, reference, plan, amount_kobo: amount, currency: "ZAR", status: "initialized" });
     if (insertError) throw insertError;
     try {
       const checkout = await paystack("/transaction/initialize", payload);
-      return json(res, 200, { authorization_url: checkout.authorization_url, reference, plan, amount_zar: amount / 100, recurring: !!planCode });
+      return json(res, 200, { authorization_url: checkout.authorization_url, reference, plan, amount_zar: amount / 100, recurring: false });
     } catch (paymentError) {
       await db.from("mc_payment_transactions").update({ status: "failed" }).eq("reference", reference);
       throw paymentError;
