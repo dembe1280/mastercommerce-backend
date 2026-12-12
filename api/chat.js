@@ -250,35 +250,42 @@ export default async function handler(req, res) {
   if (v.error) return bad(res, v.code || 400, v.error);
 
   const usage = classifyUsage(v.messages, v.attachments);
-  let premiumDb, reservationId;
+  /* Free users: 30 credits per 5-hour window, enforced by the database clock.
+     Premium users (paid period still running) bypass the reservation entirely. */
+  let premiumDb, reservationId, reservedCharge = 0, reservedWindow = null;
   try {
     premiumDb = serviceDb();
-    const { data: reserve, error: reserveError } = await premiumDb.rpc("mc_premium_reserve", {
-      p_user: user.id, p_tier: usage.tier, p_cost: usage.cost,
+    const { data: reserve, error: reserveError } = await premiumDb.rpc("mc_free_reserve", {
+      p_user: user.id, p_cost: usage.cost,
     });
     if (reserveError) throw reserveError;
     if (!reserve?.ok) {
       return res.status(429).json({
-        error: "Your usage allowance has been reached. Upgrade to Premium or wait for your allowance to reset.",
-        code: "USAGE_LIMIT", tier: usage.tier, allowance: reserve?.allowance ?? 0,
+        error: "Free usage limit reached. Your free credits will be available again when the countdown ends, or upgrade to Premium for unlimited access.",
+        code: "USAGE_LIMIT", tier: usage.tier, allowance: reserve?.limit ?? 30,
         used: reserve?.used ?? 0, remaining: reserve?.remaining ?? 0,
+        reset_at: reserve?.reset_at ?? null, seconds_until_reset: reserve?.seconds_until_reset ?? null,
       });
     }
-    reservationId = reserve.reservation_id;
+    if (!reserve.premium) {
+      reservationId = true;
+      reservedCharge = reserve.charge;
+      reservedWindow = reserve.window;
+    }
   } catch (e) {
-    console.error("premium usage reservation failed", e);
+    console.error("usage reservation failed", e);
     return bad(res, 503, "Usage accounting is temporarily unavailable. Please try again.");
   }
   const releaseUsage = async () => {
     if (!reservationId) return;
-    const id = reservationId; reservationId = null;
-    const { error } = await premiumDb.rpc("mc_premium_release", { p_reservation: id });
+    reservationId = null;
+    const { error } = await premiumDb.rpc("mc_free_release", { p_user: user.id, p_charge: reservedCharge, p_window: reservedWindow });
     if (error) console.error("usage release failed", error.message);
   };
   const settleUsage = async () => {
     if (!reservationId) return;
-    const id = reservationId; reservationId = null;
-    const { error } = await premiumDb.rpc("mc_premium_settle", { p_reservation: id });
+    reservationId = null;
+    const { error } = await premiumDb.rpc("mc_free_settle", { p_user: user.id, p_charge: reservedCharge, p_window: reservedWindow });
     if (error) console.error("usage settlement failed", error.message);
   };
 
