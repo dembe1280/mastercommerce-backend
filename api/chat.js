@@ -45,6 +45,37 @@ const DEFAULT_SYSTEM =
   "Show workings for calculations. Never steer the user back to studies and never mention your specialty unless asked. " +
   "If you are unsure, say so rather than guessing.";
 
+/* ---------- Personality, edited in Supabase (table mc_bot_personality, row 1) ----------
+   Added after the page's own instructions, so no code change is needed to change the tone.
+   If the table is missing or Supabase is slow, chat carries on without it. */
+const PERSONALITY_CACHE_MS = 60_000;
+let personality = { text: "", until: 0 };
+
+async function getPersonality() {
+  if (Date.now() < personality.until) return personality.text;
+  let text = personality.text;
+  try {
+    const { data, error } = await serviceDb()
+      .from("mc_bot_personality")
+      .select("personality, enabled")
+      .eq("id", 1)
+      .abortSignal(AbortSignal.timeout(2000))
+      .maybeSingle();
+    if (error) throw error;
+    text = data?.enabled ? String(data.personality || "").trim().slice(0, 4000) : "";
+  } catch (e) {
+    console.error("personality load failed", e?.message || e);
+  }
+  personality = { text, until: Date.now() + PERSONALITY_CACHE_MS };
+  return text;
+}
+
+const withPersonality = (system, text) =>
+  text
+    ? `${system}\n\nPERSONALITY (this overrides any earlier instruction about tone, greetings or closing lines. ` +
+      `It does not change accuracy, calculation layout, table layout or a requested length):\n${text}`
+    : system;
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const bad = (res, code, msg) => res.status(code).json({ error: msg });
 
@@ -290,6 +321,7 @@ export default async function handler(req, res) {
   };
 
   const wantStream = req.body.stream === true;
+  const system = withPersonality(v.system, await getPersonality());
   const contents = buildContents(v.messages, v.attachments);
 
   const controller = new AbortController();
@@ -303,7 +335,7 @@ export default async function handler(req, res) {
   try {
     const { r, error, kind } = await callUpstream({
       stream: wantStream,
-      system: v.system,
+      system,
       messages: v.messages,
       contents,
       effort: v.effort,
