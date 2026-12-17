@@ -34,6 +34,11 @@ export default async function handler(req, res) {
     if (error) throw error;
     if (!s?.enabled) return res.status(503).json({ error: "AI voice is off." });
 
+    // Gemini 3.8 reads all text aloud, so its style goes in a separate field
+    const part = s.model.startsWith("gemini-3.8")
+      ? { text, speech_metadata: { style: s.style } }
+      : { text: `${s.style}:\n${text}` };
+    const started = Date.now();
     const r = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(s.model)}:generateContent`,
       {
@@ -41,7 +46,7 @@ export default async function handler(req, res) {
         signal: AbortSignal.timeout(45_000),
         headers: { "Content-Type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
         body: JSON.stringify({
-          contents: [{ parts: [{ text: `${s.style}:\n${text}` }] }],
+          contents: [{ role: "user", parts: [part] }],
           generationConfig: {
             responseModalities: ["AUDIO"],
             speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: s.voice } } },
@@ -49,6 +54,7 @@ export default async function handler(req, res) {
         }),
       }
     );
+    console.log("tts", s.model, r.status, text.length, "chars", Date.now() - started, "ms");
     if (!r.ok) {
       console.error("tts error", r.status, (await r.text()).slice(0, 300));
       return res.status(502).json({ error: "Voice is unavailable." });
